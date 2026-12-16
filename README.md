@@ -6,7 +6,7 @@
 [![Platform](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-475569)](#prerequisites)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b.svg)](./LICENSE)
 
-A token-optimized, mistake-proof **3D Printing & Parametric CAD Agent Skill** powered by **FreeCAD's bundled OpenCASCADE + VTK Python engine**, with automated FDM printability auditing, 6-view engineering contact sheets (including `Z = 0` bed-contact highlights and 3D cross-section cutaways), and direct **Bambu Studio / OrcaSlicer** desktop & CLI handoff.
+A token-optimized, mistake-proof **3D Printing & Parametric CAD Agent Skill** powered by **FreeCAD's bundled OpenCASCADE + VTK Python engine**, with connected-patch FDM printability auditing, 6-view engineering contact sheets (including `Z = 0` bed-contact highlights, smart 3D cross-section cutaways, and inline warning banners), built-in **Gridfinity & heat-set insert** helpers, multi-object `.3mf` export, and direct **Bambu Studio / OrcaSlicer** desktop & CLI handoff.
 
 Built on the open **`SKILL.md`** specification — works seamlessly across **Google Antigravity, Claude Code, OpenAI Codex CLI, Gemini CLI, Cursor, GitHub Copilot, Windsurf, Cline, and Roo Code**.
 
@@ -26,7 +26,7 @@ Every build or edit produces a **6-view engineering contact sheet (`1200×776`)*
 3. **Top Orthographic (`+Z`)**: Displays exact `X` and `Y` coordinate bounds.
 4. **Bottom Bed Contact (`-Z` in Emerald Green)**: Highlights every square millimeter actually touching `Z = 0` in **green** against recessed cavities in **blue** — instantly catching floating models, elephant-foot fillets, or accidental floor punch-throughs.
 5. **Front Elevation (`-Y`)**: Confirms overall height and vertical alignment.
-6. **3D Cross-Section Cutaway (Amber)**: Slices right through internal pockets, floors, and hollow shells so wall and floor thicknesses are verified visually.
+6. **Smart 3D Cross-Section Cutaway (Amber)**: Automatically shifts off solid mid-ribs on even-numbered pocket grids to slice right through internal pockets, floors, and hollow shells so wall and floor thicknesses are verified visually.
 
 ---
 
@@ -92,19 +92,19 @@ git clone https://github.com/ciotorcristian/3d-print-editor.git "$HOME\.claude\s
 
 Traditional CAD agent workflows burn tokens across 4–5 shell turns per edit (build script → separate mesh audit → separate preview render → retry broken fillets). **`3d-print-editor` collapses the entire loop into a single FreeCAD execution (~65% lower token usage)**:
 
-* **Single-Pass `export_and_verify()`**: Cleans B-Rep splitters, computes exact analytical bounds (`optimalBoundingBox`), seats `ZMin = 0.000 mm`, exports `.step` + `.stl` + `.3mf`, runs the full in-memory FDM audit, and renders the 6-view PNG in **one** command (~2–4 seconds).
-* **Deep FDM Printability Audit (`inspect_model.py`)**:
-  * Exact `Z = 0` bed contact area (`mm²` and `%` of XY footprint) + Center-of-Mass XY tipping check.
-  * Watertightness (`isSolid`), disconnected floating shell count (`countComponents`), non-manifold edges, self-intersections, and B-Rep validity.
-  * Steep overhang detection (`> 45°` and `> 55°`) + internal horizontal bridge/ceiling Z-level detection.
-  * Build-plate fit checks for **Bambu Lab A1 mini (`180³`)**, **A1 / P1P / P1S / X1C (`256³`, including cutter keep-out awareness)**, and **H2D (`350×320×325`)**, including **45° diagonal XY bed fit** detection before splitting.
+* **Single-Pass `export_and_verify()`**: Cleans B-Rep splitters, computes exact analytical bounds (`optimalBoundingBox`), seats `ZMin = 0.000 mm`, exports `.step` + `.stl` + multi-object `.3mf` (preserving multi-part compounds like `box + lid` as individually arrangeable slicer objects), runs the full in-memory FDM audit, and renders the 6-view PNG in **one** command (~2–4 seconds).
+* **Connected-Patch FDM Printability Audit (`inspect_model.py`)**:
+  * Exact `Z = 0` bed contact area (`mm²` and `%` of XY footprint) + Center-of-Mass XY tipping check across Solids, Compounds, and Meshes.
+  * 2D scanline + multi-source BFS inscribed bridge-span clustering — distinguishes tiny self-bridging magnet pockets or perforated wall holes from real unsupported horizontal ceilings and steep overhangs (`> 45°` / `> 55°`).
+  * Surface-area-aware filament weight estimator (models 3 perimeters + top/bottom shells + 15% infill accurately across both thin-walled enclosures and chunky blocks).
+  * Build-plate fit checks for **Bambu Lab A1 mini (`180³`)**, **A1 / P1P / P1S / X1C (`256³`)**, and **H2D (`350×320×325`)**, including **45° diagonal XY bed fit** detection before splitting.
 * **Crash-Proof Parametric Primitives (`cad_helpers.py`)**:
-  * `safe_chamfer` & `safe_fillet` automatically back off radii on tight walls instead of crashing with `BRep_API: command not done`.
+  * `safe_chamfer` & `safe_fillet` automatically back off radii on tight walls instead of crashing with `BRep_API: command not done`; `top_edges(..., z_level=...)` and arc-safe `vertical_edges(...)` simplify stepped multi-tier fillets.
   * `cut_all` & `fuse_all` flatten compounds and auto-fuse overlapping cutters to prevent self-intersecting meshes.
-  * Ready-to-use `rounded_box`, `bottle_pocket`, `rounded_pocket` (with 45° lead-in flares), `counterbore_hole`, `hex_nut_trap`, `teardrop_hole` (support-free horizontal bores), `emboss_text`, `mesh_to_solid`, and `split_with_pins` (verifies solid cut-plane material so alignment pins never land inside hollow cavities!).
+  * Built-in **`gridfinity_bin`** & **`gridfinity_base`** (supporting integer and `0.5` half-grid footprints, 4.75 mm stepped feet, `6.2×2.15 mm` magnet holes, 4.4 mm stacking lip, and sub-compartment dividers), **`heat_set_boss`** (`FASTENER_SPECS["M2".."M6"]`), `rounded_box`, `bottle_pocket`, `rounded_pocket`, `counterbore_hole(..., sacrificial_bridge=0.4)`, `hex_nut_trap`, centered `teardrop_hole`, `emboss_text`, `mesh_to_solid`, and **`split_with_pins`** (100% support-free 45° diamond/keel alignment pins placed strictly inside verified deep solid walls).
 * **Smart Bambu Studio & OrcaSlicer Handoff (`send_to_bambu.py`)**:
-  * Automatically selects the most slicer-friendly format (`--format auto`): native Bambu `.3mf` → fresh `.step` (true smooth `G2/G3` arc toolpaths + zero raw-3MF warning modal) → `.stl`.
-  * Strips FreeCAD DLLs from `PATH`, handles Windows `SW_SHOWNORMAL` foreground activation & Job-Object daemon persistence, and supports headless `--package-3mf`.
+  * Pure stdlib Python launcher (zero FreeCAD startup overhead) with `--format auto`: native Bambu `.3mf` → fresh `.step` (true smooth `G2/G3` arc toolpaths + zero raw-3MF warning modal) → `.stl`.
+  * Probes Bambu Studio or OrcaSlicer profile write permissions (`[SANDBOX_BLOCKED]` exit code 2), strips conflicting CAD env vars, handles Windows `SW_SHOWNORMAL` foreground activation & Job-Object daemon persistence, and supports headless `--package-3mf`.
 
 ---
 
@@ -117,18 +117,20 @@ Traditional CAD agent workflows burn tokens across 4–5 shell turns per edit (b
 ├── LICENSE                         # MIT License
 ├── scripts/
 │   ├── run_freecad.py              # Cross-platform FreeCAD Python auto-locator & runner
-│   ├── cad_helpers.py              # Parametric primitives, safe fillets & 1-call export_and_verify()
-│   ├── inspect_model.py            # Deep FDM printability & topology auditor (+ --render flag)
+│   ├── cad_helpers.py              # Parametric primitives, Gridfinity/heat-set, multi-object 3MF & export_and_verify()
+│   ├── inspect_model.py            # Connected-patch FDM printability & topology auditor (+ --render flag)
 │   ├── render_preview.py           # 6-view VTK + Pillow engineering sheet renderer
-│   ├── edit_model.py               # Non-destructive CLI editor, converter & build-plate splitter
+│   ├── edit_model.py               # Non-destructive CLI editor, converter & STEP/3MF build-plate splitter
 │   └── send_to_bambu.py            # Bambu Studio / OrcaSlicer GUI launcher & headless 3MF packager
 ├── references/
 │   ├── fdm-design-rules.md         # M2–M6 fastener tables, inserts, bearings, magnets, snap-fits
 │   └── freecad-recipes.md          # Advanced multi-tier organizers, enclosures, text & Gridfinity
 ├── examples/
 │   └── pikachu_minimal_2d.py       # Runnable single-pass parametric example
+├── tests/
+│   └── test_smoke.py               # Automated end-to-end FreeCAD kernel & CLI smoke test suite
 └── assets/
-    ├── tiered_holder_preview.png   # Sample 6-view audit & cross-section render
+    ├── tiered_holder_preview.png   # Sample 6-view audit & cross-section render (with inline warning banner)
     └── pikachu_minimal_preview.png # Sample 2.5D figurine 6-view render
 ```
 
@@ -136,23 +138,26 @@ Traditional CAD agent workflows burn tokens across 4–5 shell turns per edit (b
 
 ## Quick Test & CLI Usage
 
-Verify FreeCAD auto-discovery and run the included example from the repository root:
+Verify FreeCAD auto-discovery, run the smoke test suite, and build the included example from the repository root:
 
 ```bash
 # 1. Print detected FreeCAD Python executable
 python scripts/run_freecad.py --print-python
 
-# 2. Build, export (.step/.stl/.3mf), audit, and render 6-view preview in ONE command
+# 2. Run the automated end-to-end FreeCAD smoke test suite
+python scripts/run_freecad.py tests/test_smoke.py
+
+# 3. Build, export (.step/.stl/.3mf), audit, and render 6-view preview in ONE command
 python scripts/run_freecad.py examples/pikachu_minimal_2d.py
 
-# 3. Inspect + render preview for any existing STL / 3MF / STEP / FCStd
+# 4. Inspect + render preview for any existing STL / 3MF / STEP / FCStd
 python scripts/run_freecad.py scripts/inspect_model.py examples/output/pikachu_minimal_2d.stl --render preview.png
 
-# 4. Edit or split an existing model with automatic solid-wall alignment pins
-python scripts/run_freecad.py scripts/edit_model.py input.stl output_edited.3mf --place-on-bed --add-hole 20,20,0,3.4,15 --preview edited_preview.png
+# 5. Edit or split an existing model with support-free solid-wall alignment pins
+python scripts/run_freecad.py scripts/edit_model.py input.step output_split.step --also-export output_split.3mf --split-x --place-on-bed --preview split_preview.png
 
-# 5. Open directly in Bambu Studio (or OrcaSlicer)
-python scripts/run_freecad.py scripts/send_to_bambu.py examples/output/pikachu_minimal_2d.step
+# 6. Open directly in Bambu Studio (or OrcaSlicer)
+python scripts/send_to_bambu.py examples/output/pikachu_minimal_2d.step
 ```
 
 ---

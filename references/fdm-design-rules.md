@@ -2,7 +2,7 @@
 
 Reference supplement to `SKILL.md` for **0.4 mm nozzle** on modern FDM printers (**Bambu Lab A1 mini / A1 / P1P / P1S / X1C / H2D**, Prusa, Voron, CoreXY) with PLA, PETG, ABS, ASA, or TPU.
 
-## 1. Complete Metric Fastener & Insert Table (mm)
+## 1. Complete Metric Fastener & Insert Table (mm — `cad_helpers.FASTENER_SPECS`)
 | Size | Clearance (Close / Normal) | Self-Tapping Plastic Pilot | Heat-Set Insert Bore (Standard / Voron) | Insert Min Boss OD | Socket Head Counterbore (Dia × Depth) | Hex Nut Trap (Across Flats × Depth) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **M2** | 2.2 / 2.35 | 1.75 | 3.2 | 6.4 | 4.3 × 2.2 | 4.2 × 1.8 |
@@ -12,11 +12,11 @@ Reference supplement to `SKILL.md` for **0.4 mm nozzle** on modern FDM printers 
 | **M5** | 5.3 / 5.5 | 4.50 | 6.4 | 11.6 | 9.2 × 5.2 | 8.2 × 4.2 |
 | **M6** | 6.4 / 6.6 | 5.40 | 8.0 | 14.0 | 11.0 × 6.2 | 10.3 × 5.2 |
 
-- **Sequential bridging for floating counterbores**: When a screw enters from `Z=0` upward into a recessed counterbore ceiling, avoid circular floating mid-air rings by adding a `0.4 mm` (2-layer) sacrificial bridge diaphragm across the shaft opening, or step the counterbore into a 2-stage rectangular bridge (`head_d × shaft_d` for 1 layer, then `shaft_d × shaft_d` for 1 layer).
+- **Built-in helpers**: Use `heat_set_boss(cx, cy, z0, height, size="M3", voron=False)` for pre-chamfered brass insert standoffs, and `counterbore_hole(..., from_top=False, sacrificial_bridge=0.4)` whenever a screw enters from `Z=0` upward into a recessed counterbore ceiling so no floating circular ring droops in mid-air.
 
 ## 2. Press Magnets, Bearings & Dowels
-- **Round Neodymium Magnets (`6×3 mm`, `8×3 mm`, `10×3 mm`)**:
-  - Glue-in pocket: `+0.20 mm` diameter, `+0.15 mm` depth (e.g., `6.20 × 3.15 mm` for `6×3` magnet).
+- **Round Neodymium Magnets (`6×2 mm`, `6×3 mm`, `8×3 mm`, `10×3 mm`)**:
+  - Glue-in pocket: `+0.20 mm` diameter, `+0.15 mm` depth (e.g., `6.20 × 2.15 mm` standard Gridfinity `6×2` magnet pocket, or `6.20 × 3.15 mm` for `6×3`).
   - Friction press-fit (PLA): `+0.10 mm` diameter with a `1.5 mm` rear ejection hole or crush ribs.
 - **Ball Bearings (608: `22 × 8 × 7 mm`, 625ZZ: `16 × 5 × 5 mm`)**:
   - Outer bore press-fit: `+0.10 to +0.15 mm` on OD (`22.12 mm` for 608) + `0.6 mm` 45° entry chamfer + `1.0 mm` axial seating shoulder (`OD - 2.5 mm`).
