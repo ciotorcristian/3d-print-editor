@@ -1,12 +1,14 @@
 r"""Inspect any 3D printable model (STL, 3MF, STEP/STP, OBJ, BREP, IGES, FCStd)
-for dimensions, real Z=0 bed contact area, Center-of-Mass stability, overhangs,
-elevated bridges/ceilings, shell count, filament weight, and Bambu build-plate fit.
+for dimensions, real Z=0 bed contact area, Center-of-Mass stability, connected
+overhang & bridge-span patches, shell count, shell-aware filament weight, and
+Bambu build-plate fit.
 
 Usage:
     python scripts/run_freecad.py scripts/inspect_model.py <input_file> [--render preview.png] [--compact] [--json]
 """
 
 import argparse
+from collections import deque
 import json
 import math
 import os
@@ -99,8 +101,148 @@ def fits_plate_diagonal_45(dx, dy, dz, side=256.0, pz=256.0):
     return proj <= (side - 2.0)
 
 
+def _rasterize_triangle_cells(pts, cell_xy=2.0, cell_z=1.5):
+    """Return grid cells touched by a triangle's vertices, centroid, and sampled long edges."""
+    inv_xy = 1.0 / cell_xy
+    inv_z = 1.0 / cell_z
+    cells = set()
+    cx = (pts[0][0] + pts[1][0] + pts[2][0]) / 3.0
+    cy = (pts[0][1] + pts[1][1] + pts[2][1]) / 3.0
+    cz = (pts[0][2] + pts[1][2] + pts[2][2]) / 3.0
+    cells.add((int(math.floor(cx * inv_xy)), int(math.floor(cy * inv_xy)), int(math.floor(cz * inv_z))))
+
+    for idx in range(3):
+        p0 = pts[idx]
+        p1 = pts[(idx + 1) % 3]
+        cells.add((int(math.floor(p0[0] * inv_xy)), int(math.floor(p0[1] * inv_xy)), int(math.floor(p0[2] * inv_z))))
+        dx = p1[0] - p0[0]
+        dy = p1[1] - p0[1]
+        dz = p1[2] - p0[2]
+        dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist > cell_xy:
+            steps = min(int(dist / cell_xy), 24)
+            for s in range(1, steps + 1):
+                t = s / float(steps + 1)
+                px = p0[0] + dx * t
+                py = p0[1] + dy * t
+                pz = p0[2] + dz * t
+                cells.add((int(math.floor(px * inv_xy)), int(math.floor(py * inv_xy)), int(math.floor(pz * inv_z))))
+    return cells
+
+
+def _inscribed_xy_span(xy_cells, bbox_min_span, cell_xy=2.0):
+    """Compute true maximum 2D bridge width via multi-source BFS distance to nearest supporting wall."""
+    if not xy_cells or bbox_min_span <= cell_xy * 2.0:
+        return bbox_min_span
+    dist = {}
+    q = deque()
+    for cx, cy in xy_cells:
+        if (
+            (cx - 1, cy) not in xy_cells
+            or (cx + 1, cy) not in xy_cells
+            or (cx, cy - 1) not in xy_cells
+            or (cx, cy + 1) not in xy_cells
+        ):
+            dist[(cx, cy)] = 1
+            q.append((cx, cy))
+    max_d = 1
+    while q:
+        cx, cy = q.popleft()
+        nd = dist[(cx, cy)] + 1
+        for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+            if (nx, ny) in xy_cells and (nx, ny) not in dist:
+                dist[(nx, ny)] = nd
+                if nd > max_d:
+                    max_d = nd
+                q.append((nx, ny))
+    inscribed_span = (2 * max_d - 0.5) * cell_xy
+    return min(bbox_min_span, inscribed_span)
+
+
+def _cluster_patch_stats(tri_records, cell_xy=2.0, cell_z=1.5):
+    """Cluster downward triangles into connected 3D patches and measure per-patch area & true bridge span.
+
+    Each item in tri_records is (pts, area).
+    Returns list of dicts sorted by area descending:
+        {"area": float, "min_span": float, "max_span": float, "z_avg": float}
+    """
+    if not tri_records:
+        return []
+
+    cell_to_tris = {}
+    tri_cells = []
+    for tidx, (pts, _area) in enumerate(tri_records):
+        cset = _rasterize_triangle_cells(pts, cell_xy=cell_xy, cell_z=cell_z)
+        tri_cells.append(cset)
+        for c in cset:
+            cell_to_tris.setdefault(c, []).append(tidx)
+
+    visited = [False] * len(tri_records)
+    neighbors_26 = [
+        (dx, dy, dz)
+        for dx in (-1, 0, 1)
+        for dy in (-1, 0, 1)
+        for dz in (-1, 0, 1)
+    ]
+
+    patches = []
+    for start_idx in range(len(tri_records)):
+        if visited[start_idx]:
+            continue
+        visited[start_idx] = True
+        queue = deque([start_idx])
+        visited_cells = set()
+        patch_xy_cells = set()
+
+        p_area = 0.0
+        z_weighted = 0.0
+        xmin = ymin = float("inf")
+        xmax = ymax = float("-inf")
+
+        while queue:
+            cur = queue.popleft()
+            pts, area = tri_records[cur]
+            p_area += area
+            z_tri = (pts[0][2] + pts[1][2] + pts[2][2]) / 3.0
+            z_weighted += z_tri * area
+            for p in pts:
+                if p[0] < xmin:
+                    xmin = p[0]
+                if p[0] > xmax:
+                    xmax = p[0]
+                if p[1] < ymin:
+                    ymin = p[1]
+                if p[1] > ymax:
+                    ymax = p[1]
+
+            for cx, cy, cz in tri_cells[cur]:
+                patch_xy_cells.add((cx, cy))
+                for ox, oy, oz in neighbors_26:
+                    nc = (cx + ox, cy + oy, cz + oz)
+                    if nc in visited_cells:
+                        continue
+                    visited_cells.add(nc)
+                    for nb in cell_to_tris.get(nc, ()):
+                        if not visited[nb]:
+                            visited[nb] = True
+                            queue.append(nb)
+
+        sx = max(xmax - xmin, 0.0)
+        sy = max(ymax - ymin, 0.0)
+        true_span = _inscribed_xy_span(patch_xy_cells, min(sx, sy), cell_xy=cell_xy)
+        patches.append({
+            "area": p_area,
+            "min_span": true_span,
+            "max_span": max(sx, sy),
+            "z_avg": round(z_weighted / max(p_area, 1e-6), 1),
+        })
+
+    patches.sort(key=lambda p: p["area"], reverse=True)
+    return patches
+
+
 def analyze_facets_fdm(mesh, zmin):
-    """Single-pass FDM printability analysis over mesh facets (auto-strided on huge meshes)."""
+    """Single-pass FDM printability analysis with connected-patch clustering for overhangs & bridges."""
     count = int(mesh.CountFacets)
     if count == 0:
         return {
@@ -108,7 +250,12 @@ def analyze_facets_fdm(mesh, zmin):
             "contact_bounds": None,
             "overhang_45_area_mm2": 0.0,
             "overhang_55_area_mm2": 0.0,
+            "significant_overhang_55_area_mm2": 0.0,
+            "max_overhang_patch_area_mm2": 0.0,
             "flat_ceiling_area_mm2": 0.0,
+            "unsupported_ceiling_area_mm2": 0.0,
+            "max_bridge_span_mm": 0.0,
+            "self_bridging_pockets_count": 0,
             "ceiling_z_levels_mm": [],
             "total_surface_area_mm2": 0.0,
         }
@@ -127,10 +274,14 @@ def analyze_facets_fdm(mesh, zmin):
     c_xmax = float("-inf")
     c_ymin = float("inf")
     c_ymax = float("-inf")
-    ceiling_buckets = {}
 
     bed_z_tol = zmin + 0.08
-    ignore_bottom_chamfer_z = zmin + 0.65
+    # Standard bottom 45-deg chamfers are 0.8-1.2mm; ignore <=45-deg slopes in bottom 1.25mm band
+    ignore_chamfer_45_z = zmin + 1.25
+    ignore_steep_z = zmin + 0.30
+
+    ceil_tris = []
+    steep_non_ceil_tris = []
 
     for i in range(0, count, stride):
         f = facets[i]
@@ -155,21 +306,52 @@ def analyze_facets_fdm(mesh, zmin):
                     c_ymax = p[1]
             continue
 
-        if f_zmin > ignore_bottom_chamfer_z:
-            if nz < -0.7071:
-                ov45_area += area
+        if f_zmin > ignore_chamfer_45_z and nz < -0.7071:
+            ov45_area += area
+
+        if f_zmin > ignore_steep_z:
             if nz < -0.8192:
                 ov55_area += area
+                if nz >= -0.965:
+                    steep_non_ceil_tris.append((pts, area))
             if nz < -0.965:
                 ceil_area += area
-                z_key = round((z0 + z1 + z2) / 3.0, 1)
-                ceiling_buckets[z_key] = ceiling_buckets.get(z_key, 0.0) + area
+                ceil_tris.append((pts, area))
 
-    sig_ceilings = sorted(z for z, a in ceiling_buckets.items() if a >= 25.0)
+    # Connected-patch analysis: separate tiny self-bridging magnet/screw holes (<10.5mm span) from real ceilings
+    unsupported_ceil_area = 0.0
+    max_bridge_span = 0.0
+    self_bridging_count = 0
+    unsupported_z_levels = []
+
+    if ceil_area >= 20.0:
+        ceil_patches = _cluster_patch_stats(ceil_tris, cell_xy=2.0, cell_z=1.2)
+        for cp in ceil_patches:
+            # Small pockets/grooves whose true 2D bridge span is <= 8.5mm (& <350mm2) or <=10.0mm (& <85mm2) self-bridge cleanly
+            if cp["min_span"] <= 4.5 or (cp["min_span"] <= 8.5 and cp["area"] < 350.0) or (cp["min_span"] <= 10.0 and cp["area"] < 85.0):
+                if cp["area"] >= 4.0:
+                    self_bridging_count += 1
+            elif cp["area"] >= 35.0:
+                unsupported_ceil_area += cp["area"]
+                if cp["min_span"] > max_bridge_span:
+                    max_bridge_span = cp["min_span"]
+                unsupported_z_levels.append(cp["z_avg"])
+
     merged_ceilings = []
-    for z in sig_ceilings:
+    for z in sorted(unsupported_z_levels):
         if not merged_ceilings or abs(z - merged_ceilings[-1]) > 0.35:
             merged_ceilings.append(z)
+
+    # Steep non-ceiling overhangs (>55 deg): ignore micro roof-arcs of small (<8mm) horizontal wall holes
+    sig_ov55_area = unsupported_ceil_area
+    max_ov_patch = unsupported_ceil_area
+    if steep_non_ceil_tris and (ov55_area - ceil_area) >= 25.0:
+        ov_patches = _cluster_patch_stats(steep_non_ceil_tris, cell_xy=1.8, cell_z=1.8)
+        for op in ov_patches:
+            if op["area"] >= 22.0 or op["max_span"] > 8.5:
+                sig_ov55_area += op["area"]
+                if op["area"] > max_ov_patch:
+                    max_ov_patch = op["area"]
 
     contact_bounds = (
         [round(c_xmin, 2), round(c_xmax, 2), round(c_ymin, 2), round(c_ymax, 2)]
@@ -182,13 +364,48 @@ def analyze_facets_fdm(mesh, zmin):
         "contact_bounds": contact_bounds,
         "overhang_45_area_mm2": round(ov45_area, 1),
         "overhang_55_area_mm2": round(ov55_area, 1),
+        "significant_overhang_55_area_mm2": round(sig_ov55_area, 1),
+        "max_overhang_patch_area_mm2": round(max_ov_patch, 1),
         "flat_ceiling_area_mm2": round(ceil_area, 1),
+        "unsupported_ceiling_area_mm2": round(unsupported_ceil_area, 1),
+        "max_bridge_span_mm": round(max_bridge_span, 1),
+        "self_bridging_pockets_count": self_bridging_count,
         "ceiling_z_levels_mm": merged_ceilings[:8],
         "total_surface_area_mm2": round(total_area, 1),
     }
 
 
-def inspect_geometry(shape=None, mesh=None, file_path="<memory>", format_name=None, file_size_kb=None):
+def _compute_center_of_mass(shape, mesh, bb):
+    """Safely compute 3D Center of Mass across B-Rep Solids, Compounds, and pure Meshes."""
+    try:
+        if shape is not None:
+            if getattr(shape, "ShapeType", "") == "Solid":
+                return shape.CenterOfMass
+            if shape.Solids:
+                tot_v = sum(abs(s.Volume) for s in shape.Solids)
+                if tot_v > 1e-6:
+                    return FreeCAD.Vector(
+                        sum(s.CenterOfMass.x * abs(s.Volume) for s in shape.Solids) / tot_v,
+                        sum(s.CenterOfMass.y * abs(s.Volume) for s in shape.Solids) / tot_v,
+                        sum(s.CenterOfMass.z * abs(s.Volume) for s in shape.Solids) / tot_v,
+                    )
+        if mesh is not None and hasattr(mesh, "CenterOfGravity"):
+            cog = mesh.CenterOfGravity
+            if cog is not None:
+                return cog
+    except Exception:
+        pass
+    return bb.Center
+
+
+def inspect_geometry(
+    shape=None,
+    mesh=None,
+    file_path="<memory>",
+    format_name=None,
+    file_size_kb=None,
+    expected_shells=None,
+):
     if shape is None and mesh is None:
         raise ValueError("inspect_geometry requires at least shape or mesh.")
 
@@ -207,11 +424,8 @@ def inspect_geometry(shape=None, mesh=None, file_path="<memory>", format_name=No
     dx, dy, dz = bb.XLength, bb.YLength, bb.ZLength
     footprint_mm2 = max(dx * dy, 1e-6)
 
-    vol_mm3 = shape.Volume if shape is not None else mesh.Volume
-    vol_cm3 = abs(vol_mm3) / 1000.0
-    pla_solid_g = vol_cm3 * 1.24
-    pla_typical_g = pla_solid_g * 0.38
-    petg_typical_g = vol_cm3 * 1.27 * 0.38
+    vol_mm3 = abs(shape.Volume if shape is not None else mesh.Volume)
+    vol_cm3 = vol_mm3 / 1000.0
 
     is_solid = bool(mesh.isSolid())
     components = int(mesh.countComponents())
@@ -221,31 +435,31 @@ def inspect_geometry(shape=None, mesh=None, file_path="<memory>", format_name=No
     brep_valid = bool(shape.isValid()) if shape is not None else None
 
     fdm = analyze_facets_fdm(mesh, bb.ZMin)
+    area_mm2 = fdm["total_surface_area_mm2"]
+
+    # Shell-aware filament weight model (3 walls + 4 top/bottom layers ~= 0.95mm avg shell + 15% interior infill)
+    if vol_mm3 > 1e-3 and area_mm2 > 1e-3:
+        shell_frac = min(0.95, (area_mm2 * 0.95) / vol_mm3)
+        eff_fill_ratio = shell_frac + (1.0 - shell_frac) * 0.15
+    else:
+        eff_fill_ratio = 0.38
+
+    pla_solid_g = vol_cm3 * 1.24
+    pla_typical_g = pla_solid_g * eff_fill_ratio
+    petg_typical_g = vol_cm3 * 1.27 * eff_fill_ratio
+
     bed_pct = round(100.0 * fdm["bed_contact_area_mm2"] / footprint_mm2, 1)
-    ov55_pct = round(
-        100.0 * fdm["overhang_55_area_mm2"] / max(fdm["total_surface_area_mm2"], 1e-6), 1
+    sig_ov55_pct = round(
+        100.0 * fdm["significant_overhang_55_area_mm2"] / max(area_mm2, 1e-6), 1
     )
 
     stable_on_bed = True
-    try:
-        if hasattr(shape, "CenterOfMass"):
-            com = shape.CenterOfMass
-        elif shape is not None and shape.Solids:
-            tot_v = sum(abs(s.Volume) for s in shape.Solids) or 1.0
-            com = FreeCAD.Vector(
-                sum(s.CenterOfMass.x * abs(s.Volume) for s in shape.Solids) / tot_v,
-                sum(s.CenterOfMass.y * abs(s.Volume) for s in shape.Solids) / tot_v,
-                sum(s.CenterOfMass.z * abs(s.Volume) for s in shape.Solids) / tot_v,
-            )
-        else:
-            com = bb.Center
-        cb = fdm["contact_bounds"]
-        if cb is not None:
-            cx0, cx1, cy0, cy1 = cb
-            if not (cx0 - 1.0 <= com.x <= cx1 + 1.0 and cy0 - 1.0 <= com.y <= cy1 + 1.0):
-                stable_on_bed = False
-    except Exception:
-        pass
+    com = _compute_center_of_mass(shape, mesh, bb)
+    cb = fdm["contact_bounds"]
+    if cb is not None:
+        cx0, cx1, cy0, cy1 = cb
+        if not (cx0 - 1.0 <= com.x <= cx1 + 1.0 and cy0 - 1.0 <= com.y <= cy1 + 1.0):
+            stable_on_bed = False
 
     on_bed_z0 = abs(bb.ZMin) <= 0.05
     warnings = []
@@ -264,7 +478,7 @@ def inspect_geometry(shape=None, mesh=None, file_path="<memory>", format_name=No
         warnings.append("INVALID B-REP: OpenCASCADE shape.isValid() returned False.")
     if not is_solid:
         warnings.append("NON-WATERTIGHT MESH: Open boundaries/holes detected. Run --repair.")
-    if components > 1:
+    if components > 1 and (expected_shells is None or components != int(expected_shells)):
         warnings.append(
             f"MULTI-SHELL ({components} disconnected components): Verify no unintended floating pieces or unfused bosses."
         )
@@ -295,15 +509,20 @@ def inspect_geometry(shape=None, mesh=None, file_path="<memory>", format_name=No
             "NEAR 256mm LIMIT: On Bambu P1/X1, note the 18x28mm front-left cutter exclusion zone."
         )
 
-    if fdm["flat_ceiling_area_mm2"] >= 40.0:
+    if fdm["unsupported_ceiling_area_mm2"] >= 40.0:
         lvls = ", ".join(f"{z:.1f}" for z in fdm["ceiling_z_levels_mm"])
         warnings.append(
-            f"FLAT CEILING / BRIDGE ({fdm['flat_ceiling_area_mm2']:.0f} mm2 at Z={lvls} mm): Ensure bridge span <= 30mm or enable supports."
+            f"FLAT CEILING / BRIDGE ({fdm['unsupported_ceiling_area_mm2']:.0f} mm2, span ~{fdm['max_bridge_span_mm']:.1f}mm at Z={lvls} mm): Ensure bridge span <= 25mm or enable supports."
         )
-    elif fdm["overhang_55_area_mm2"] >= 60.0:
+    elif (fdm["significant_overhang_55_area_mm2"] - fdm["unsupported_ceiling_area_mm2"]) >= 50.0:
         warnings.append(
-            f"STEEP OVERHANGS >55 deg ({fdm['overhang_55_area_mm2']:.0f} mm2 / {ov55_pct:.1f}%): Consider supports or 45 deg chamfers."
+            f"STEEP OVERHANGS >55 deg ({fdm['significant_overhang_55_area_mm2']:.0f} mm2 / {sig_ov55_pct:.1f}%): Consider supports or 45 deg chamfers."
         )
+
+    supports_needed = (
+        fdm["max_bridge_span_mm"] > 28.0
+        or (fdm["significant_overhang_55_area_mm2"] - fdm["unsupported_ceiling_area_mm2"]) >= 80.0
+    )
 
     return {
         "file": os.path.abspath(file_path) if os.path.exists(file_path) else file_path,
@@ -322,22 +541,26 @@ def inspect_geometry(shape=None, mesh=None, file_path="<memory>", format_name=No
             "pla_typical_15pct_infill": round(pla_typical_g, 1),
             "petg_typical_15pct_infill": round(petg_typical_g, 1),
             "pla_100pct_solid": round(pla_solid_g, 1),
+            "effective_fill_pct": round(eff_fill_ratio * 100.0, 1),
         },
         "fdm_printability": {
             "bed_contact_area_mm2": fdm["bed_contact_area_mm2"],
             "bed_contact_footprint_pct": bed_pct,
             "overhang_gt45_area_mm2": fdm["overhang_45_area_mm2"],
             "overhang_gt55_area_mm2": fdm["overhang_55_area_mm2"],
+            "significant_overhang_gt55_area_mm2": fdm["significant_overhang_55_area_mm2"],
             "flat_ceiling_area_mm2": fdm["flat_ceiling_area_mm2"],
+            "unsupported_ceiling_area_mm2": fdm["unsupported_ceiling_area_mm2"],
+            "max_bridge_span_mm": fdm["max_bridge_span_mm"],
+            "self_bridging_pockets_count": fdm["self_bridging_pockets_count"],
             "ceiling_z_levels_mm": fdm["ceiling_z_levels_mm"],
-            "supports_likely_needed": (
-                fdm["overhang_55_area_mm2"] > max(120.0, fdm["flat_ceiling_area_mm2"] * 1.05)
-            ),
+            "supports_likely_needed": supports_needed,
         },
         "geometry": {
             "facets": int(mesh.CountFacets),
             "points": int(mesh.CountPoints),
             "components": components,
+            "expected_shells": int(expected_shells) if expected_shells is not None else None,
             "brep_valid": brep_valid,
             "brep_solids": len(shape.Solids) if shape is not None else None,
             "brep_faces": len(shape.Faces) if shape is not None else None,
@@ -354,7 +577,7 @@ def inspect_geometry(shape=None, mesh=None, file_path="<memory>", format_name=No
     }
 
 
-def inspect(path):
+def inspect(path, expected_shells=None):
     info, shape, mesh = load_model(path)
     return inspect_geometry(
         shape=shape,
@@ -362,6 +585,7 @@ def inspect(path):
         file_path=info["file"],
         format_name=info["format"],
         file_size_kb=info["file_size_kb"],
+        expected_shells=expected_shells,
     )
 
 
@@ -389,10 +613,12 @@ def print_report(r, compact=False):
         f"nonManifold={g['has_non_manifolds']}, selfInt={g['has_self_intersections']}, "
         f"badNormals={g['non_uniform_oriented_facets']}, facets={g['facets']}{brep_tag}"
     )
+    sb_tag = f" ({f['self_bridging_pockets_count']} small self-bridging)" if f.get("self_bridging_pockets_count") else ""
     print(
         f"  FDM    : bedContact={f['bed_contact_area_mm2']:.0f} mm2 ({f['bed_contact_footprint_pct']:.1f}% XY), "
         f"stable={r['stable_on_bed']}, overhang>45={f['overhang_gt45_area_mm2']:.0f} mm2, "
-        f"overhang>55={f['overhang_gt55_area_mm2']:.0f} mm2, flatCeil={f['flat_ceiling_area_mm2']:.0f} mm2"
+        f"overhang>55={f['significant_overhang_gt55_area_mm2']:.0f} mm2, "
+        f"flatCeil={f['unsupported_ceiling_area_mm2']:.0f} mm2{sb_tag}"
     )
     if not compact:
         print(
@@ -412,6 +638,7 @@ def main():
     parser.add_argument("input", help="Path to STL, 3MF, STEP, OBJ, BREP, or FCStd file")
     parser.add_argument("--json", action="store_true", help="Output JSON report")
     parser.add_argument("--compact", action="store_true", help="Ultra-compact output")
+    parser.add_argument("--expected-shells", type=int, default=None, help="Expected disconnected shell count for multi-part models")
     parser.add_argument("--render", help="Optional output PNG path to also render 6-view preview in one run")
     args = parser.parse_args()
 
@@ -423,6 +650,7 @@ def main():
             file_path=info["file"],
             format_name=info["format"],
             file_size_kb=info["file_size_kb"],
+            expected_shells=args.expected_shells,
         )
         if args.json:
             print(json.dumps(report, indent=2))
