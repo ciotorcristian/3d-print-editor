@@ -7,7 +7,7 @@ r"""Render a token-optimized 6-view (1200x776) shaded engineering contact sheet:
   6. MID SECTION     3D cutaway showing internal wall & floor thicknesses in amber
 
 Usage:
-    python scripts/run_freecad.py scripts/render_preview.py <input_file> <output.png> [--section-axis auto|x|y]
+    python scripts/run_freecad.py scripts/render_preview.py <input_file> <output.png> [--section-axis auto|x|y] [--section-pos MM]
 """
 
 import argparse
@@ -46,6 +46,36 @@ FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
     "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
 )
+
+
+def _fmt_int_coord(val):
+    iv = int(round(val))
+    return "0" if iv == 0 else str(iv)
+
+
+def _text_width(draw, text, font):
+    try:
+        bbox = draw.textbbox((0, 0), text, font=font)
+        return bbox[2] - bbox[0]
+    except Exception:
+        return len(text) * 7
+
+
+def _truncate_to_width(draw, text, font, max_px):
+    if _text_width(draw, text, font) <= max_px:
+        return text
+    ell = "..."
+    lo, hi = 0, len(text)
+    best = ell
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = text[:mid].rstrip() + ell
+        if _text_width(draw, cand, font) <= max_px:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
 
 
 def make_bed_grid_actor(bb):
@@ -165,6 +195,67 @@ def make_bed_contact_polydata(poly_data, zmin):
     bed_pd.SetPoints(out_pts)
     bed_pd.SetPolys(out_polys)
     return bed_pd
+
+
+def _measure_cut_contour_length(reader, origin, normal):
+    """Measure total 3D cut-contour perimeter length to avoid slicing through solid ribs between pockets."""
+    plane = vtk.vtkPlane()
+    plane.SetOrigin(*origin)
+    plane.SetNormal(*normal)
+    cutter = vtk.vtkCutter()
+    cutter.SetCutFunction(plane)
+    cutter.SetInputConnection(reader.GetOutputPort())
+    cutter.Update()
+    pd = cutter.GetOutput()
+    if pd is None or pd.GetNumberOfCells() == 0:
+        return 0.0
+    pts = pd.GetPoints()
+    id_list = vtk.vtkIdList()
+    total_len = 0.0
+    for cid in range(pd.GetNumberOfCells()):
+        pd.GetCellPoints(cid, id_list)
+        n_ids = id_list.GetNumberOfIds()
+        for k in range(n_ids - 1):
+            p0 = pts.GetPoint(id_list.GetId(k))
+            p1 = pts.GetPoint(id_list.GetId(k + 1))
+            total_len += math.sqrt(
+                (p1[0] - p0[0]) ** 2 + (p1[1] - p0[1]) ** 2 + (p1[2] - p0[2]) ** 2
+            )
+    return total_len
+
+
+def _choose_section_position(reader, bb, use_x_cut, section_pos=None):
+    """Select section plane position; auto-shifts off solid mid-ribs on even-numbered pocket grids."""
+    cx = (bb.XMin + bb.XMax) / 2.0
+    cy = (bb.YMin + bb.YMax) / 2.0
+    cz = (bb.ZMin + bb.ZMax) / 2.0
+
+    if section_pos is not None:
+        return float(section_pos)
+
+    umin = bb.XMin if use_x_cut else bb.YMin
+    span = bb.XLength if use_x_cut else bb.YLength
+    normal = (1.0, 0.0, 0.0) if use_x_cut else (0.0, 1.0, 0.0)
+    mid_pos = cx if use_x_cut else cy
+
+    if span < 8.0:
+        return mid_pos
+
+    def _len_at(pos):
+        orig = (pos, cy, cz) if use_x_cut else (cx, pos, cz)
+        return _measure_cut_contour_length(reader, orig, normal)
+
+    len_mid = _len_at(mid_pos)
+    best_pos = mid_pos
+    best_len = len_mid
+    for frac in (0.375, 0.625):
+        cand_pos = umin + span * frac
+        cand_len = _len_at(cand_pos)
+        # Only shift away from midpoint if an offset cut reveals >=18% more internal contour detail
+        if cand_len > max(best_len, len_mid * 1.18):
+            best_len = cand_len
+            best_pos = cand_pos
+    return best_pos
 
 
 def add_three_point_lights(ren):
@@ -346,9 +437,18 @@ def load_font(size):
     return ImageFont.load_default()
 
 
-def render_from_loaded(input_path, output_path, shape=None, mesh=None, report=None, section_axis="auto"):
+def render_from_loaded(
+    input_path,
+    output_path,
+    shape=None,
+    mesh=None,
+    report=None,
+    section_axis="auto",
+    section_pos=None,
+):
     tmp_dir = tempfile.mkdtemp(prefix="fc_preview_")
     try:
+        caller_supplied_geom = (mesh is not None) or (shape is not None)
         if mesh is None and shape is None:
             _, shape, mesh = inspect_model.load_model(input_path)
         elif mesh is None:
@@ -359,7 +459,8 @@ def render_from_loaded(input_path, output_path, shape=None, mesh=None, report=No
         if report is None:
             report = inspect_model.inspect_geometry(shape=shape, mesh=mesh, file_path=input_path)
 
-        if os.path.exists(input_path) and os.path.splitext(input_path)[1].lower() == ".stl":
+        # Always serialize in-memory mesh when shape/mesh was supplied so edits never render a stale disk STL
+        if (not caller_supplied_geom) and os.path.exists(input_path) and os.path.splitext(input_path)[1].lower() == ".stl":
             stl_path = input_path
         else:
             stl_path = os.path.join(tmp_dir, "preview.stl")
@@ -377,20 +478,24 @@ def render_from_loaded(input_path, output_path, shape=None, mesh=None, report=No
         cz = (bb.ZMin + bb.ZMax) / 2.0
 
         use_x_cut = (bb.XLength >= bb.YLength) if section_axis == "auto" else (section_axis == "x")
+        cut_coord = _choose_section_position(reader, bb, use_x_cut, section_pos=section_pos)
         if use_x_cut:
-            sec_plane = ((cx, cy, cz), (1.0, 0.0, 0.0))
+            sec_plane = ((cut_coord, cy, cz), (1.0, 0.0, 0.0))
             sec_dir = (-0.95, -0.58, 0.42)
-            sec_label = f"SECTION X={cx:.1f}mm (amber = cut wall/floor)"
+            sec_label = f"SECTION X={cut_coord:.1f}mm (amber = cut wall/floor)"
         else:
-            sec_plane = ((cx, cy, cz), (0.0, 1.0, 0.0))
+            sec_plane = ((cx, cut_coord, cz), (0.0, 1.0, 0.0))
             sec_dir = (0.58, -0.95, 0.42)
-            sec_label = f"SECTION Y={cy:.1f}mm (amber = cut wall/floor)"
+            sec_label = f"SECTION Y={cut_coord:.1f}mm (amber = cut wall/floor)"
 
+        warnings_list = report.get("warnings") or []
         tile_w, tile_h = 392, 350
-        header_h = 58
+        header_h = 78 if warnings_list else 58
         gap = 6
 
         bed_pct = report["fdm_printability"]["bed_contact_footprint_pct"]
+        x0_s, x1_s = _fmt_int_coord(bb.XMin), _fmt_int_coord(bb.XMax)
+        y0_s, y1_s = _fmt_int_coord(bb.YMin), _fmt_int_coord(bb.YMax)
         views = [
             {
                 "label": "1. ISO FRONT-RIGHT (+X=Red, +Y=Grn, +Z=Blu)",
@@ -408,7 +513,7 @@ def render_from_loaded(input_path, output_path, shape=None, mesh=None, report=No
                 "zoom": 1.10,
             },
             {
-                "label": f"3. TOP (+Z | X:{bb.XMin:.0f}..{bb.XMax:.0f}, Y:{bb.YMin:.0f}..{bb.YMax:.0f})",
+                "label": f"3. TOP (+Z | X:{x0_s}..{x1_s}, Y:{y0_s}..{y1_s})",
                 "dir": (0.0, 0.0, 1.0),
                 "up": (0, 1, 0),
                 "parallel": True,
@@ -453,14 +558,16 @@ def render_from_loaded(input_path, output_path, shape=None, mesh=None, report=No
         w = report["weight_estimate_g"]
         is_solid = g["is_solid_watertight"]
         shells = g["components"]
+        shell_word = "shell" if shells == 1 else "shells"
 
         draw.text((14, 7), f"3D Print Audit & Preview: {fname}", fill=(255, 255, 255), font=title_font)
 
-        if is_solid and report["on_bed_z0"] and not report["warnings"]:
-            badge_txt = f"PRINT-READY ({shells} shell)"
+        if is_solid and report["on_bed_z0"] and not warnings_list:
+            badge_txt = f"PRINT-READY ({shells} {shell_word})"
             badge_col = (110, 231, 183)
         elif is_solid and report["on_bed_z0"]:
-            badge_txt = f"WATERTIGHT ({len(report['warnings'])} note)"
+            note_word = "note" if len(warnings_list) == 1 else "notes"
+            badge_txt = f"WATERTIGHT ({len(warnings_list)} {note_word})"
             badge_col = (253, 224, 71)
         else:
             badge_txt = "CHECK WARNINGS!"
@@ -474,7 +581,14 @@ def render_from_loaded(input_path, output_path, shape=None, mesh=None, report=No
             f"Facets: {g['facets']:,}  |  {bed_txt}"
         )
         draw.text((14, 33), meta, fill=(203, 213, 225), font=sub_font)
-        draw.text((canvas_w - 230, 19), badge_txt, fill=badge_col, font=sub_font)
+        badge_x = max(canvas_w - _text_width(draw, badge_txt, sub_font) - 16, 760)
+        draw.text((badge_x, 10 if warnings_list else 19), badge_txt, fill=badge_col, font=sub_font)
+
+        if warnings_list:
+            extra = f" (+{len(warnings_list) - 1} more)" if len(warnings_list) > 1 else ""
+            raw_warn = f"Note: {warnings_list[0]}{extra}"
+            warn_txt = _truncate_to_width(draw, raw_warn, label_font, canvas_w - 28)
+            draw.text((14, 56), warn_txt, fill=badge_col, font=label_font)
 
         for idx, vcfg in enumerate(views):
             col_idx = idx % 3
@@ -485,9 +599,10 @@ def render_from_loaded(input_path, output_path, shape=None, mesh=None, report=No
             img = render_view(reader, bb, vcfg, tile_w, tile_h, tmp_png, bed_pd=bed_pd)
             canvas.paste(img, (px, py))
 
-            pill_w = min(tile_w - 14, max(210, len(vcfg["label"]) * 7 + 16))
+            lbl = _truncate_to_width(draw, vcfg["label"], label_font, tile_w - 28)
+            pill_w = min(tile_w - 14, _text_width(draw, lbl, label_font) + 14)
             draw.rectangle([px + 7, py + 7, px + 7 + pill_w, py + 27], fill=(20, 30, 44))
-            draw.text((px + 13, py + 9), vcfg["label"], fill=(241, 245, 249), font=label_font)
+            draw.text((px + 14, py + 9), lbl, fill=(241, 245, 249), font=label_font)
 
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
         canvas.save(output_path, optimize=True)
@@ -497,8 +612,8 @@ def render_from_loaded(input_path, output_path, shape=None, mesh=None, report=No
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def render_contact_sheet(input_path, output_path, section_axis="auto"):
-    return render_from_loaded(input_path, output_path, section_axis=section_axis)
+def render_contact_sheet(input_path, output_path, section_axis="auto", section_pos=None):
+    return render_from_loaded(input_path, output_path, section_axis=section_axis, section_pos=section_pos)
 
 
 def main():
@@ -506,10 +621,16 @@ def main():
     parser.add_argument("input", help="Input 3D model (STL, 3MF, STEP, OBJ, BREP, FCStd)")
     parser.add_argument("output", help="Output PNG image path")
     parser.add_argument("--section-axis", choices=["auto", "x", "y"], default="auto")
+    parser.add_argument("--section-pos", type=float, default=None, help="Explicit section plane X or Y position (mm)")
     args = parser.parse_args()
 
     try:
-        render_contact_sheet(args.input, args.output, section_axis=args.section_axis)
+        render_contact_sheet(
+            args.input,
+            args.output,
+            section_axis=args.section_axis,
+            section_pos=args.section_pos,
+        )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
