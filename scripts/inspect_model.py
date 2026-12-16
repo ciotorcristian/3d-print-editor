@@ -102,31 +102,48 @@ def fits_plate_diagonal_45(dx, dy, dz, side=256.0, pz=256.0):
 
 
 def _rasterize_triangle_cells(pts, cell_xy=2.0, cell_z=1.5):
-    """Return grid cells touched by a triangle's vertices, centroid, and sampled long edges."""
+    """Return 3D grid cells covered by a triangle's full 2D interior, edges, and vertices."""
     inv_xy = 1.0 / cell_xy
     inv_z = 1.0 / cell_z
-    cells = set()
-    cx = (pts[0][0] + pts[1][0] + pts[2][0]) / 3.0
-    cy = (pts[0][1] + pts[1][1] + pts[2][1]) / 3.0
-    cz = (pts[0][2] + pts[1][2] + pts[2][2]) / 3.0
-    cells.add((int(math.floor(cx * inv_xy)), int(math.floor(cy * inv_xy)), int(math.floor(cz * inv_z))))
+    cz_cell = int(math.floor(((pts[0][2] + pts[1][2] + pts[2][2]) / 3.0) * inv_z))
 
-    for idx in range(3):
-        p0 = pts[idx]
-        p1 = pts[(idx + 1) % 3]
-        cells.add((int(math.floor(p0[0] * inv_xy)), int(math.floor(p0[1] * inv_xy)), int(math.floor(p0[2] * inv_z))))
-        dx = p1[0] - p0[0]
-        dy = p1[1] - p0[1]
-        dz = p1[2] - p0[2]
-        dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-        if dist > cell_xy:
-            steps = min(int(dist / cell_xy), 24)
-            for s in range(1, steps + 1):
-                t = s / float(steps + 1)
-                px = p0[0] + dx * t
-                py = p0[1] + dy * t
-                pz = p0[2] + dz * t
-                cells.add((int(math.floor(px * inv_xy)), int(math.floor(py * inv_xy)), int(math.floor(pz * inv_z))))
+    v2d = sorted((p[0] * inv_xy, p[1] * inv_xy) for p in pts)
+    # Sort strictly by Y coordinate for scanline interior fill
+    (xa, ya), (xb, yb), (xc, yc) = sorted(v2d, key=lambda v: v[1])
+
+    cells = {
+        (int(math.floor(xa)), int(math.floor(ya)), cz_cell),
+        (int(math.floor(xb)), int(math.floor(yb)), cz_cell),
+        (int(math.floor(xc)), int(math.floor(yc)), cz_cell),
+        (int(math.floor((xa + xb + xc) / 3.0)), int(math.floor((ya + yb + yc) / 3.0)), cz_cell),
+    }
+
+    # Add edge boundary samples so thin diagonal slivers never disconnect across row boundaries
+    for (x0, y0), (x1, y1) in (((xa, ya), (xb, yb)), ((xb, yb), (xc, yc)), ((xa, ya), (xc, yc))):
+        dx, dy = x1 - x0, y1 - y0
+        steps = min(int(math.hypot(dx, dy) * 1.5), 80)
+        for s in range(1, steps + 1):
+            t = s / float(steps + 1)
+            cells.add((int(math.floor(x0 + dx * t)), int(math.floor(y0 + dy * t)), cz_cell))
+
+    # Fill 2D triangle interior across Y scanlines (critical for 2-triangle CAD planar ceilings)
+    total_dy = yc - ya
+    if total_dy > 0.25:
+        iy_min = int(math.floor(ya))
+        iy_max = int(math.floor(yc))
+        if (iy_max - iy_min) <= 250:
+            for iy in range(iy_min, iy_max + 1):
+                ys = min(max(iy + 0.5, ya + 1e-4), yc - 1e-4)
+                x_ac = xa + (xc - xa) * ((ys - ya) / total_dy)
+                if ys <= yb:
+                    seg_dy = yb - ya
+                    x_other = xa if seg_dy < 1e-6 else (xa + (xb - xa) * ((ys - ya) / seg_dy))
+                else:
+                    seg_dy = yc - yb
+                    x_other = xb if seg_dy < 1e-6 else (xb + (xc - xb) * ((ys - yb) / seg_dy))
+                x_lo, x_hi = (x_ac, x_other) if x_ac <= x_other else (x_other, x_ac)
+                for ix in range(int(math.floor(x_lo)), int(math.floor(x_hi)) + 1):
+                    cells.add((ix, iy, cz_cell))
     return cells
 
 
