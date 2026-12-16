@@ -72,6 +72,16 @@ def save_output(path, shape, mesh, linear_deflection=0.05, angular_deflection=0.
         shape.exportBrep(path)
         return shape, mesh
 
+    if ext == ".3mf":
+        mesh = cad_helpers.write_3mf(
+            path,
+            shape=shape,
+            mesh=mesh,
+            linear_deflection=linear_deflection,
+            angular_deflection=angular_deflection,
+        )
+        return shape, mesh
+
     if ext in MESH_EXTS:
         if shape is not None and mesh is None:
             mesh = MeshPart.meshFromShape(
@@ -107,16 +117,20 @@ def main():
     p.add_argument("--center-xy", action="store_true", help="Center X and Y around 0.0 mm")
     p.add_argument("--to-solid", action="store_true", help="Convert input mesh to B-Rep solid")
     p.add_argument("--deflection", type=float, default=0.05, help="STL/3MF linear deflection mm (default 0.05)")
+    p.add_argument("--expected-shells", type=int, default=None, help="Expected shell count for multi-part outputs")
     p.add_argument("--preview", help="Render 6-view preview PNG of final edited model in the same run")
     p.add_argument("--no-audit", action="store_true", help="Skip automatic post-edit FDM audit printout")
     args = p.parse_args()
 
-    if os.path.abspath(args.input) == os.path.abspath(args.output):
-        print("ERROR: Refusing to overwrite input file in place. Write to <name>_edited.<ext>.", file=sys.stderr)
-        sys.exit(1)
+    all_targets = [args.output] + list(args.also_export)
+    in_abs = os.path.abspath(args.input)
+    for tgt in all_targets:
+        if in_abs == os.path.abspath(tgt):
+            print("ERROR: Refusing to overwrite input file in place. Write to <name>_edited.<ext>.", file=sys.stderr)
+            sys.exit(1)
 
     in_ext = os.path.splitext(args.input)[1].lower()
-    out_exts = [os.path.splitext(x)[1].lower() for x in [args.output] + args.also_export]
+    out_exts = [os.path.splitext(x)[1].lower() for x in all_targets]
 
     shape = None
     mesh = None
@@ -231,34 +245,67 @@ def main():
         else:
             mesh.translate(tx, ty, tz)
 
+    expected_shells = args.expected_shells
+    both_halves_fit_256 = False
+
     if args.split_x is not None or args.split_y is not None:
         sp_axis = "x" if args.split_x is not None else "y"
         raw_val = args.split_x if sp_axis == "x" else args.split_y
         cut_pos = None if raw_val == "mid" else float(raw_val)
         part_a, part_b = cad_helpers.split_with_pins(shape, axis=sp_axis, cut_pos=cut_pos, pin_d=args.pin_dia)
-        base, ext = os.path.splitext(args.output)
-        path_a = f"{base}_partA{ext}"
-        path_b = f"{base}_partB{ext}"
-        save_output(path_a, part_a, None, linear_deflection=args.deflection)
-        save_output(path_b, part_b, None, linear_deflection=args.deflection)
-        print(f"[SAVED SPLIT] {path_a} & {path_b}")
+
+        mesh_a_cache = None
+        mesh_b_cache = None
+        saved_halves = []
+        for target_p in all_targets:
+            base, ext = os.path.splitext(target_p)
+            path_a = f"{base}_partA{ext}"
+            path_b = f"{base}_partB{ext}"
+            _, mesh_a_cache = save_output(path_a, part_a, mesh_a_cache, linear_deflection=args.deflection)
+            _, mesh_b_cache = save_output(path_b, part_b, mesh_b_cache, linear_deflection=args.deflection)
+            saved_halves.extend([path_a, path_b])
+        print(f"[SAVED SPLIT] {', '.join(saved_halves)}")
+
+        bba, bbb = part_a.BoundBox, part_b.BoundBox
+        both_halves_fit_256 = (
+            inspect_model.fits_plate(bba.XLength, bba.YLength, bba.ZLength, (256.0, 256.0, 256.0))
+            and inspect_model.fits_plate(bbb.XLength, bbb.YLength, bbb.ZLength, (256.0, 256.0, 256.0))
+        )
+
         shift = FreeCAD.Vector(15.0, 0, 0) if sp_axis == "x" else FreeCAD.Vector(0, 15.0, 0)
         pb_vis = part_b.copy()
         pb_vis.translate(shift)
         vis_comp = Part.makeCompound([part_a, pb_vis])
-        vis_mesh = MeshPart.meshFromShape(Shape=vis_comp, LinearDeflection=args.deflection, AngularDeflection=0.1, Relative=False)
-        vis_mesh.write(args.output)
+        vis_mesh = MeshPart.meshFromShape(
+            Shape=vis_comp, LinearDeflection=args.deflection, AngularDeflection=0.10, Relative=False
+        )
+        for target_p in all_targets:
+            save_output(target_p, vis_comp, vis_mesh, linear_deflection=args.deflection)
         shape, mesh = vis_comp, vis_mesh
+        if expected_shells is None:
+            expected_shells = len(vis_comp.Solids)
     else:
         out_mesh_cache = mesh
-        for out_path in [args.output] + args.also_export:
+        for out_path in all_targets:
             shape, out_mesh_cache = save_output(out_path, shape, out_mesh_cache, linear_deflection=args.deflection)
         mesh = out_mesh_cache
-        print(f"[SAVED] {', '.join([args.output] + args.also_export)}")
+        print(f"[SAVED] {', '.join(all_targets)}")
 
     report = None
     if not args.no_audit or args.preview:
-        report = inspect_model.inspect_geometry(shape=shape, mesh=mesh, file_path=args.output)
+        report = inspect_model.inspect_geometry(
+            shape=shape,
+            mesh=mesh,
+            file_path=args.output,
+            expected_shells=expected_shells,
+        )
+        if both_halves_fit_256:
+            report["plate_fit"]["A1_P1_X1_256"] = True
+            report["plate_fit"]["A1_P1_X1_256_diagonal45"] = True
+            report["warnings"] = [
+                w for w in report["warnings"]
+                if "256mm" not in w and "256x256" not in w
+            ]
         if not args.no_audit:
             inspect_model.print_report(report)
 

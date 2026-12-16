@@ -5,8 +5,8 @@ Features:
 - Smart `--format auto` selection: native Bambu .3mf -> fresh .step (true G2/G3
   CAD arcs, zero modal warning) -> .stl.
 - Sandbox detection (`[SANDBOX_BLOCKED]` exit code 2) when user profile dirs
-  (%APPDATA%\BambuStudio, ~/Library/Application Support/BambuStudio, ~/.config/BambuStudio)
-  are write-blocked by an AI agent sandbox.
+  (%APPDATA%\BambuStudio or OrcaSlicer, ~/Library/Application Support/...,
+  ~/.config/...) are write-blocked by an AI agent sandbox.
 - Windows Job-Object & SW_HIDE protection: strips FreeCAD DLLs from PATH, forces
   SW_SHOWNORMAL (1) + foreground focus, and waits cleanly when run as a daemon.
 - macOS (`open -a`) & Linux (binary / Flatpak) desktop launch support.
@@ -28,9 +28,15 @@ import zipfile
 
 def find_slicer_exe(slicer="auto"):
     """Locate Bambu Studio (or OrcaSlicer fallback) across Windows, macOS, and Linux."""
-    env_exe = os.environ.get("BAMBU_STUDIO_EXE", "").strip()
-    if env_exe and os.path.isfile(env_exe):
-        return env_exe, "Bambu Studio"
+    if slicer in ("auto", "bambu"):
+        env_bambu = os.environ.get("BAMBU_STUDIO_EXE", "").strip()
+        if env_bambu and os.path.isfile(env_bambu):
+            lbl = "OrcaSlicer" if "orca" in os.path.basename(env_bambu).lower() else "Bambu Studio"
+            return env_bambu, lbl
+    if slicer in ("auto", "orca"):
+        env_orca = os.environ.get("ORCA_SLICER_EXE", "").strip()
+        if env_orca and os.path.isfile(env_orca):
+            return env_orca, "OrcaSlicer"
 
     sys_name = platform.system().lower()
     bambu_candidates = []
@@ -89,23 +95,24 @@ def find_slicer_exe(slicer="auto"):
                     return f"flatpak:{app_id}", label
 
     raise FileNotFoundError(
-        "Bambu Studio executable not found. Install Bambu Studio (https://bambulab.com/en/download/studio) "
-        "or set BAMBU_STUDIO_EXE to its executable path."
+        "Bambu Studio / OrcaSlicer executable not found. Install Bambu Studio "
+        "(https://bambulab.com/en/download/studio) or set BAMBU_STUDIO_EXE / ORCA_SLICER_EXE."
     )
 
 
-def ensure_profile_writable():
+def ensure_profile_writable(label="Bambu Studio"):
     """Fail immediately (1 ms, code 2) if an agent sandbox blocks slicer profile directories."""
+    folder_name = "OrcaSlicer" if "orca" in label.lower() else "BambuStudio"
     sys_name = platform.system().lower()
     if sys_name == "windows":
         base = os.environ.get("APPDATA", "")
-        slicer_dir = os.path.join(base, "BambuStudio") if base else ""
+        slicer_dir = os.path.join(base, folder_name) if base else ""
     elif sys_name == "darwin":
         base = os.path.expanduser("~/Library/Application Support")
-        slicer_dir = os.path.join(base, "BambuStudio")
+        slicer_dir = os.path.join(base, folder_name)
     else:
         base = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
-        slicer_dir = os.path.join(base, "BambuStudio")
+        slicer_dir = os.path.join(base, folder_name)
 
     target_dir = slicer_dir if (slicer_dir and os.path.isdir(slicer_dir)) else base
     if not target_dir or not os.path.isdir(target_dir):
@@ -228,7 +235,7 @@ def _show_and_focus_windows_pid(target_pid):
 
 
 def launch_slicer_gui(exe, label, files, no_wait=False):
-    ensure_profile_writable()
+    ensure_profile_writable(label)
     sys_name = platform.system().lower()
     names = ", ".join(os.path.basename(f) for f in files)
     env = _clean_slicer_env()
@@ -292,7 +299,7 @@ def launch_slicer_gui(exe, label, files, no_wait=False):
 
 
 def package_bambu_3mf(exe, label, inputs, out_3mf):
-    ensure_profile_writable()
+    ensure_profile_writable(label)
     abs_out = os.path.abspath(out_3mf)
     out_dir = os.path.dirname(abs_out)
     out_name = os.path.basename(abs_out)
@@ -307,7 +314,9 @@ def package_bambu_3mf(exe, label, inputs, out_3mf):
 
     res = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
     if not os.path.isfile(abs_out) or os.path.getsize(abs_out) == 0:
-        print(f"ERROR: {label} CLI did not produce output .3mf.", file=sys.stderr, flush=True)
+        detail = (res.stderr or res.stdout or "").strip()
+        suffix = f" Details: {detail[:300]}" if detail else ""
+        print(f"ERROR: {label} CLI did not produce output .3mf.{suffix}", file=sys.stderr, flush=True)
         sys.exit(2)
 
     print(f"[BAMBU_3MF] Packaged native {label} project: {abs_out} ({os.path.getsize(abs_out) // 1024} KB)", flush=True)
