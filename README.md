@@ -159,10 +159,11 @@ python scripts/run_freecad.py scripts/send_to_bambu.py examples/output/pikachu_m
 
 ## Example Prompts to Try With Your AI Agent
 
-* *"Design a 2-tier perfume bottle organizer (5 slots in front Ø22mm, 4 slots in back Ø30mm) with 1.5mm clearance, bottom chamfer, and open it in Bambu Studio."*
-* *"Inspect `bracket.stl`, drill four M3 counterbored mounting holes on a 40×40mm pattern, make sure it sits flat on Z=0, and show me the 6-view preview."*
-* *"This 310mm tray is too wide for my Bambu P1S — split it in half with alignment pins and export print-ready STEP and 3MF files."*
-* *"Create a small hyperminimalist 2D desk figurine that prints flat without supports but stands upright on its base."*
+* **Electronics Enclosure**: *"Design a two-piece enclosure for an ESP32 dev board (56 × 29 × 15 mm internal clearance) with a USB-C port cutout, top ventilation slots, four M2.5 heat-set insert bosses, and open it in Bambu Studio."*
+* **Gridfinity Workshop Bin**: *"Create a 2×3 Gridfinity organizer bin with custom pockets for digital calipers, hex driver bits, and 4 SD/microSD card slots, seated flat on Z=0 with bottom chamfers."*
+* **Functional Desk / Wall Mount**: *"Build a heavy-duty under-desk clamp hook for headphones (fits a 28 mm desk thickness) with 3.2 mm walls, filleted inner corners, and a support-free teardrop horizontal M4 bolt hole."*
+* **Edit & Repair an Existing STL**: *"Inspect `nema17_bracket.stl`, fix any mesh holes, widen the center bore to 22.5 mm, drill four M3 counterbored holes on a 31 × 31 mm pattern, and show me the 6-view cross-section preview."*
+* **Split Oversized Parts for the Build Plate**: *"This 320 mm mechanical keyboard wrist rest exceeds my 256×256 mm plate — split it in half with alignment pins, align both halves on Z=0, and export print-ready STEP and 3MF files."*
 
 ---
 
